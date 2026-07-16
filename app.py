@@ -1,5 +1,7 @@
-from flask import Flask, request, jsonify, render_template, redirect
+from flask import Flask, request, jsonify, render_template, redirect, send_file
 import json
+import io
+import qrcode
 from flask_mysqldb import MySQL
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
@@ -22,9 +24,13 @@ mysql = MySQL(app)
 @app.route('/')
 def home():
     cursor = mysql.connection.cursor()
-    cursor.execute("SELECT COUNT(*) FROM seats")
-    count = cursor.fetchone()
-    return f'Database connected! Total seats: {count[0]}'
+    cursor.execute("SELECT seat_number, is_occupied FROM seats")
+    rows = cursor.fetchall()
+    total = len(rows)
+    free = sum(1 for r in rows if not r[1])
+    occupied = sum(1 for r in rows if r[1])
+    seats = [{'seat_number': row[0], 'is_occupied': bool(row[1])} for row in rows]
+    return render_template('home.html', seats=seats, total=total, free=free, occupied=occupied)
 
 @app.route('/allocate', methods=['POST'])
 def allocate():
@@ -42,8 +48,14 @@ def allocate():
     cursor.execute("SELECT * FROM seats WHERE seat_number = %s", (seat_number,))
     seat = cursor.fetchone()
 
-    if seat[2]:
-        return jsonify({'success': False, 'message': 'Seat already occupied!'})
+    if seat[2] and seat[2] == student_roll:
+        new_expires_at = datetime.now() + timedelta(hours=2)
+        cursor.execute("UPDATE seats SET expires_at=%s WHERE seat_number=%s", (new_expires_at, seat_number))
+        mysql.connection.commit()
+        return jsonify({'success': True, 'message': f'Seat {seat_number} extended for 2 more hours!'})
+
+    if seat[2] and seat[2] != student_roll:
+        return jsonify({'success': False, 'message': f'Seat {seat_number} is already occupied by someone else!'})
 
     allocated_at = datetime.now()
     expires_at = allocated_at + timedelta(hours=2)
@@ -143,19 +155,20 @@ def get_penalties():
         })
 
     return jsonify(penalties)
+
 @app.route('/analytics', methods=['GET'])
 def analytics():
     cursor = mysql.connection.cursor()
-    
+
     cursor.execute("SELECT COUNT(*) FROM seats WHERE is_occupied = TRUE")
     occupied = cursor.fetchone()[0]
-    
+
     cursor.execute("SELECT COUNT(*) FROM seats WHERE is_occupied = FALSE")
     free = cursor.fetchone()[0]
-    
+
     cursor.execute("SELECT COUNT(*) FROM seats")
     total = cursor.fetchone()[0]
-    
+
     cursor.execute("""
         SELECT HOUR(allocated_at), COUNT(*) 
         FROM seats 
@@ -164,11 +177,9 @@ def analytics():
         ORDER BY HOUR(allocated_at)
     """)
     hourly = cursor.fetchall()
-    
     hourly_data = {str(row[0]): row[1] for row in hourly}
-    
     utilization = round((occupied / total) * 100, 1) if total > 0 else 0
-    
+
     return jsonify({
         'total': total,
         'occupied': occupied,
@@ -176,50 +187,26 @@ def analytics():
         'utilization_percent': utilization,
         'hourly_data': hourly_data
     })
+
 @app.route('/qr/<seat_number>')
 def generate_qr(seat_number):
-    import qrcode
-    import io
-    from flask import send_file
-    
-    url = f'http://127.0.0.1:5000/scan/{seat_number}'
-    
+    url = f'https://ghost-seating-management.onrender.com/scan/{seat_number}'
     qr = qrcode.QRCode(version=1, box_size=10, border=5)
     qr.add_data(url)
     qr.make(fit=True)
-    
     img = qr.make_image(fill_color='black', back_color='white')
-    
     buf = io.BytesIO()
     img.save(buf, format='PNG')
     buf.seek(0)
-    
     return send_file(buf, mimetype='image/png')
-def auto_expire_seats():
-    with app.app_context():
-        cursor = mysql.connection.cursor()
-        cursor.execute("""
-            UPDATE seats 
-            SET is_occupied=FALSE, student_roll=NULL, allocated_at=NULL, expires_at=NULL 
-            WHERE is_occupied=TRUE AND expires_at < NOW()
-        """)
-        mysql.connection.commit()
-        cursor.close()
-
-scheduler = BackgroundScheduler()
-scheduler.add_job(func=auto_expire_seats, trigger='interval', minutes=1)
-scheduler.start()
-
-from flask import render_template
-import json
 
 @app.route('/admin')
 def admin():
     cursor = mysql.connection.cursor()
-    
+
     cursor.execute("SELECT seat_number, is_occupied, student_roll, allocated_at, expires_at FROM seats")
     rows = cursor.fetchall()
-    
+
     seats = []
     for row in rows:
         now = datetime.now()
@@ -339,6 +326,7 @@ def analytics_page():
         day_stats=day_stats,
         logs=[]
     )
+
 @app.route('/free', methods=['POST'])
 def free_seat():
     seat_number = request.form.get('seat_number')
@@ -351,7 +339,20 @@ def free_seat():
     mysql.connection.commit()
     return redirect('/admin')
 
+def auto_expire_seats():
+    with app.app_context():
+        cursor = mysql.connection.cursor()
+        cursor.execute("""
+            UPDATE seats 
+            SET is_occupied=FALSE, student_roll=NULL, allocated_at=NULL, expires_at=NULL 
+            WHERE is_occupied=TRUE AND expires_at < NOW()
+        """)
+        mysql.connection.commit()
+        cursor.close()
 
+scheduler = BackgroundScheduler()
+scheduler.add_job(func=auto_expire_seats, trigger='interval', minutes=1)
+scheduler.start()
 
 if __name__ == '__main__':
     app.run(debug=True)

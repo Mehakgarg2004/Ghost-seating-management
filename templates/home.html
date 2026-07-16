@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Library Seat System</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; }
+  body { background: #f4f6f8; padding: 24px; }
+  .container { max-width: 800px; margin: 0 auto; }
+  h1 { font-size: 26px; color: #1a1a1a; margin-bottom: 6px; }
+  p.sub { color: #666; font-size: 14px; margin-bottom: 24px; }
+  .stats { display: grid; grid-template-columns: repeat(3,1fr); gap: 12px; margin-bottom: 24px; }
+  .stat { background: white; border-radius: 12px; padding: 16px; text-align: center; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+  .stat-num { font-size: 28px; font-weight: 700; }
+  .stat-label { font-size: 12px; color: #777; margin-top: 4px; }
+  .green { color: #2e7d32; } .red { color: #c62828; } .purple { color: #5e35b1; }
+  .legend { display: flex; gap: 16px; margin-bottom: 14px; font-size: 13px; color: #555; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .seat-grid { display: grid; grid-template-columns: repeat(6,1fr); gap: 10px; margin-bottom: 24px; }
+  .seat { border-radius: 12px; padding: 14px 6px; text-align: center; text-decoration: none; display: block; transition: transform .1s; border: 1px solid transparent; }
+  .seat:hover { transform: scale(1.06); }
+  .seat.free { background: #e8f5e9; border-color: #a5d6a7; }
+  .seat.occupied { background: #fde7e7; border-color: #ef9a9a; cursor: not-allowed; }
+  .seat-num { font-size: 14px; font-weight: 700; color: #1a1a1a; }
+  .seat-status { font-size: 11px; color: #666; margin-top: 3px; }
+  .nav { display: flex; gap: 10px; }
+  .nav a { padding: 10px 18px; border-radius: 10px; font-size: 13px; font-weight: 500; text-decoration: none; background: white; color: #1a1a1a; border: 1px solid #ddd; }
+  .nav a:hover { background: #f0f0f0; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>📚 Library Seat System</h1>
+  <p class="sub">Click on a free seat to book it for 2 hours</p>
+
+  <div class="stats">
+    <div class="stat"><div class="stat-num green">{{ free }}</div><div class="stat-label">Free Seats</div></div>
+    <div class="stat"><div class="stat-num red">{{ occupied }}</div><div class="stat-label">Occupied</div></div>
+    <div class="stat"><div class="stat-num purple">{{ total }}</div><div class="stat-label">Total Seats</div></div>
+  </div>
+
+  <div class="legend">
+    <span><span class="dot" style="background:#a5d6a7"></span>Free — click to book</span>
+    <span><span class="dot" style="background:#ef9a9a"></span>Occupied</span>
+  </div>
+
+  <div class="seat-grid">
+    {% for seat in seats %}
+      {% if seat.is_occupied %}
+        <div class="seat occupied">
+          <div class="seat-num">{{ seat.seat_number }}</div>
+          <div class="seat-status">Occupied</div>
+        </div>
+      {% else %}
+        <a href="/scan/{{ seat.seat_number }}" class="seat free">
+          <div class="seat-num">{{ seat.seat_number }}</div>
+          <div class="seat-status">Free</div>
+        </a>
+      {% endif %}
+    {% endfor %}
+  </div>
+
+  <div class="nav">
+    <a href="/admin">Admin Dashboard</a>
+    <a href="/analytics-page">Analytics</a>
+  </div>
+</div>
+</body>
+</html>
