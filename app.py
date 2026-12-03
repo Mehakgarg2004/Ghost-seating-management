@@ -1,29 +1,144 @@
-from flask import Flask, request, jsonify, render_template, redirect, send_file
+from flask import Flask, request, jsonify, render_template, redirect, send_file, g
 import json
 import io
 import qrcode
-from flask_mysqldb import MySQL
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 import os
+import re
+import sqlite3
 
 load_dotenv()
 
 app = Flask(__name__)
 
-app.config['MYSQL_HOST'] = os.getenv('MYSQL_HOST')
-app.config['MYSQL_USER'] = os.getenv('MYSQL_USER')
-app.config['MYSQL_PASSWORD'] = os.getenv('MYSQL_PASSWORD')
-app.config['MYSQL_DB'] = os.getenv('MYSQL_DB')
-app.config['MYSQL_PORT'] = int(os.getenv('MYSQL_PORT', 3306))
-app.secret_key = os.getenv('SECRET_KEY')
+app.secret_key = os.getenv('SECRET_KEY', 'dev-secret-key')
 
-mysql = MySQL(app)
+# ---------------------------------------------------------------------------
+# Database
+# Uses MySQL when MYSQL_HOST is set and reachable. Otherwise it falls back to a
+# local SQLite database that is created and seeded with seats automatically,
+# so the app always starts (e.g. after a free hosted database expires).
+# ---------------------------------------------------------------------------
+SQLITE_PATH = os.getenv('SQLITE_PATH', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'library.db'))
+SEAT_NUMBERS = [f'{row}{n}' for row in 'ABC' for n in range(1, 9)]  # A1..C8
+
+
+def _mysql_config():
+    return dict(host=os.getenv('MYSQL_HOST'), user=os.getenv('MYSQL_USER'),
+                password=os.getenv('MYSQL_PASSWORD') or '', database=os.getenv('MYSQL_DB'),
+                port=int(os.getenv('MYSQL_PORT', 3306)), connect_timeout=5)
+
+
+def _choose_backend():
+    if not os.getenv('MYSQL_HOST'):
+        return 'sqlite'
+    try:
+        import MySQLdb
+        MySQLdb.connect(**_mysql_config()).close()
+        return 'mysql'
+    except Exception as e:  # unreachable / deleted database
+        print(f'[db] MySQL unavailable ({e}); falling back to SQLite', flush=True)
+        return 'sqlite'
+
+
+DB_BACKEND = _choose_backend()
+print(f'[db] using {DB_BACKEND}', flush=True)
+
+sqlite3.register_adapter(datetime, lambda d: d.strftime('%Y-%m-%d %H:%M:%S'))
+sqlite3.register_converter('DATETIME', lambda b: datetime.strptime(b.decode()[:19], '%Y-%m-%d %H:%M:%S'))
+
+
+class _SQLiteCursor:
+    """Lets the MySQL-style queries in this file run unchanged on SQLite."""
+
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql, params=()):
+        sql = sql.replace('%s', '?').replace('NOW()', "datetime('now','localtime')")
+        sql = re.sub(r'HOUR\(([^)]+)\)', r"CAST(strftime('%H', \1) AS INTEGER)", sql)
+        return self._cur.execute(sql, params)
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def close(self):
+        self._cur.close()
+
+
+class _SQLiteConnection:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self):
+        return _SQLiteCursor(self._conn.cursor())
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
+def get_db():
+    if 'db' not in g:
+        if DB_BACKEND == 'mysql':
+            import MySQLdb
+            g.db = MySQLdb.connect(**_mysql_config())
+        else:
+            g.db = _SQLiteConnection(sqlite3.connect(
+                SQLITE_PATH, detect_types=sqlite3.PARSE_DECLTYPES, check_same_thread=False))
+    return g.db
+
+
+@app.teardown_appcontext
+def _close_db(exc):
+    db = g.pop('db', None)
+    if db is not None:
+        db.close()
+
+
+def init_db():
+    """Create tables and seats for the SQLite fallback (MySQL is assumed set up)."""
+    if DB_BACKEND != 'sqlite':
+        return
+    with app.app_context():
+        db = get_db()
+        cur = db.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS seats (
+                seat_number  VARCHAR(10) PRIMARY KEY,
+                is_occupied  BOOLEAN DEFAULT FALSE,
+                student_roll VARCHAR(50),
+                allocated_at DATETIME,
+                expires_at   DATETIME
+            )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS penalties (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_roll  VARCHAR(50) UNIQUE,
+                report_count  INTEGER DEFAULT 0,
+                is_blocked    BOOLEAN DEFAULT FALSE,
+                blocked_until DATETIME,
+                last_reported DATETIME
+            )""")
+        cur.execute("SELECT COUNT(*) FROM seats")
+        if cur.fetchone()[0] == 0:
+            for seat in SEAT_NUMBERS:
+                cur.execute("INSERT INTO seats (seat_number, is_occupied) VALUES (%s, FALSE)", (seat,))
+        db.commit()
+
+
+init_db()
 
 @app.route('/')
 def home():
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("SELECT seat_number, is_occupied FROM seats")
     rows = cursor.fetchall()
     total = len(rows)
@@ -38,7 +153,7 @@ def allocate():
     seat_number = data.get('seat_number')
     student_roll = data.get('student_roll')
 
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
 
     cursor.execute("SELECT is_blocked, blocked_until FROM penalties WHERE student_roll = %s", (student_roll,))
     penalty = cursor.fetchone()
@@ -51,7 +166,7 @@ def allocate():
     if seat[2] and seat[2] == student_roll:
         new_expires_at = datetime.now() + timedelta(hours=2)
         cursor.execute("UPDATE seats SET expires_at=%s WHERE seat_number=%s", (new_expires_at, seat_number))
-        mysql.connection.commit()
+        get_db().commit()
         return jsonify({'success': True, 'message': f'Seat {seat_number} extended for 2 more hours!'})
 
     if seat[2] and seat[2] != student_roll:
@@ -65,7 +180,7 @@ def allocate():
         SET is_occupied=TRUE, student_roll=%s, allocated_at=%s, expires_at=%s 
         WHERE seat_number=%s
     """, (student_roll, allocated_at, expires_at, seat_number))
-    mysql.connection.commit()
+    get_db().commit()
 
     return jsonify({'success': True, 'message': f'Seat {seat_number} allocated to {student_roll} for 2 hours!'})
 
@@ -74,19 +189,19 @@ def release():
     data = request.get_json()
     seat_number = data.get('seat_number')
 
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("""
         UPDATE seats 
         SET is_occupied=FALSE, student_roll=NULL, allocated_at=NULL, expires_at=NULL 
         WHERE seat_number=%s
     """, (seat_number,))
-    mysql.connection.commit()
+    get_db().commit()
 
     return jsonify({'success': True, 'message': f'Seat {seat_number} released!'})
 
 @app.route('/seats', methods=['GET'])
 def get_seats():
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("SELECT seat_number, is_occupied, student_roll, expires_at FROM seats")
     rows = cursor.fetchall()
 
@@ -106,7 +221,7 @@ def report():
     data = request.get_json()
     seat_number = data.get('seat_number')
 
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("SELECT student_roll FROM seats WHERE seat_number = %s", (seat_number,))
     seat = cursor.fetchone()
 
@@ -133,7 +248,7 @@ def report():
             WHERE student_roll=%s
         """, (new_count, is_blocked, blocked_until, student_roll))
 
-    mysql.connection.commit()
+    get_db().commit()
 
     if penalty and penalty[2] + 1 >= 2:
         return jsonify({'success': True, 'message': f'{student_roll} has been blocked for 24 hours!'})
@@ -141,7 +256,7 @@ def report():
 
 @app.route('/penalties', methods=['GET'])
 def get_penalties():
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("SELECT student_roll, report_count, is_blocked, blocked_until FROM penalties")
     rows = cursor.fetchall()
 
@@ -158,7 +273,7 @@ def get_penalties():
 
 @app.route('/analytics', methods=['GET'])
 def analytics():
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
 
     cursor.execute("SELECT COUNT(*) FROM seats WHERE is_occupied = TRUE")
     occupied = cursor.fetchone()[0]
@@ -202,7 +317,7 @@ def generate_qr(seat_number):
 
 @app.route('/admin')
 def admin():
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
 
     cursor.execute("SELECT seat_number, is_occupied, student_roll, allocated_at, expires_at FROM seats")
     rows = cursor.fetchall()
@@ -253,7 +368,7 @@ def admin():
 
 @app.route('/scan/<seat_number>')
 def scan(seat_number):
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("SELECT is_occupied, student_roll, expires_at FROM seats WHERE seat_number = %s", (seat_number,))
     seat = cursor.fetchone()
 
@@ -273,7 +388,7 @@ def scan(seat_number):
 
 @app.route('/analytics-page')
 def analytics_page():
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
 
     cursor.execute("SELECT COUNT(*) FROM seats WHERE is_occupied = TRUE")
     occupied = cursor.fetchone()[0]
@@ -330,24 +445,24 @@ def analytics_page():
 @app.route('/free', methods=['POST'])
 def free_seat():
     seat_number = request.form.get('seat_number')
-    cursor = mysql.connection.cursor()
+    cursor = get_db().cursor()
     cursor.execute("""
         UPDATE seats 
         SET is_occupied=FALSE, student_roll=NULL, allocated_at=NULL, expires_at=NULL 
         WHERE seat_number=%s
     """, (seat_number,))
-    mysql.connection.commit()
+    get_db().commit()
     return redirect('/admin')
 
 def auto_expire_seats():
     with app.app_context():
-        cursor = mysql.connection.cursor()
+        cursor = get_db().cursor()
         cursor.execute("""
             UPDATE seats 
             SET is_occupied=FALSE, student_roll=NULL, allocated_at=NULL, expires_at=NULL 
             WHERE is_occupied=TRUE AND expires_at < NOW()
         """)
-        mysql.connection.commit()
+        get_db().commit()
         cursor.close()
 
 scheduler = BackgroundScheduler()
