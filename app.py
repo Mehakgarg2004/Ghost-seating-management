@@ -12,6 +12,9 @@ import sqlite3
 load_dotenv()
 
 app = Flask(__name__)
+# Render terminates HTTPS at its proxy; trust its headers so generated links use https://
+from werkzeug.middleware.proxy_fix import ProxyFix
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 
 app.secret_key = os.getenv('SECRET_KEY', 'dev-secret-key')
 
@@ -305,7 +308,7 @@ def analytics():
 
 @app.route('/qr/<seat_number>')
 def generate_qr(seat_number):
-    url = f'https://ghost-seating-management.onrender.com/scan/{seat_number}'
+    url = f"{request.url_root.rstrip('/')}/scan/{seat_number}"  # works on any domain
     qr = qrcode.QRCode(version=1, box_size=10, border=5)
     qr.add_data(url)
     qr.make(fit=True)
